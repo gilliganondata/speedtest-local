@@ -10,7 +10,9 @@ Nothing about this is particularly robust, as it was a quick and hacky little si
 
 `run-speedtest.r` is an R script that runs the speed test. It rights the results of the test to `speedtest_log.csv`. The location of this file is hardcoded in the script. There are some other instructions for getting the Speedtest CLI set up in the comments in that script.
 
-Once the script is configured and working, it can be scheduled using the `cronR` package on the Mac or using Task Scheduler on Windows. The schedule can be set up for any frequency.
+Once the script is configured and working, it can be scheduled using the `cronR` package on the Mac or using Task Scheduler on Windows. The schedule can be set up for any frequency, but Ookla limits how often the CLI can be used. The limit isn't published, but, starting on 2026-10-30, running every 15 minutes led to about half of the tests being rejected ("Limit reached: Too many requests received"). Every 30 minutes is about as often as it seems to allow.
+
+Each row in the log has a `status`: `ok`, `rate_limited` (Ookla declined to run the test), or `error` (the test failed, which includes the internet being down). Only `error` rows are treated as outtages in the results.
 
 If there are specific "events" you want to record and see in the results as intervention markers, create a `key_events_log.csv` that has a structure like the following:
 
@@ -26,6 +28,6 @@ There are two options for viewing results (aside from just downloading `speedtes
 
 - `results-speedtest.qmd` - this is a static view of the data, but it includes all of the metrics (some of which I don't entirely know what they mean).
 
-- `results-speedtest-interactive.qmd` - this is a Quarto doc that includes Shiny so the date range can be adjusted, and the results can be smoothed by turning them into a rolling average. This will also show any events in the `key_events_log.csv` file that fall in the selected date range. And, it will display "detected outtages" which is a bit of a misnomer, as it just means time blocks where data wasn't collected when it tried to run the speedtest.
+- `results-speedtest-interactive.qmd` - this is a Quarto doc that includes Shiny so the date range can be adjusted, and the results can be smoothed by turning them into a rolling average. This will also show any events in the `key_events_log.csv` file that fall in the selected date range. And, it will display "detected outtages" which is a bit of a misnomer, as it just means time blocks where the speedtest ran and failed (not including tests rejected by Ookla's rate limit).
 
 ![](example-results.png)

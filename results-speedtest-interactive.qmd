@@ -15,10 +15,13 @@ execute:
 if (!require("pacman")) install.packages("pacman")
 pacman::p_load(tidyverse,
                scales,          # Quick and easy number formatting - %s in cells
-               zoo,             # For rollmean() - rolling average
+               zoo,             # For rollapplyr() - rolling average
                lubridate,       # Work with dates
                stringr,
                gt)
+
+# Functions for finding and displaying outtages
+source("detect-outtages.R")
 
 # Get data
 df_results <- read_csv("speedtest_log.csv") |> 
@@ -38,9 +41,11 @@ df_names <- tibble(orig_name = c("download_mbps",
                                   "Upload Latency IQM (ms)",
                                   "Upload Latency Jitter (ms)"))
 
-# Make it long format and add the nicer names
+# Make it long format and add the nicer names. Leave out the tests that Ookla declined
+# to run, as those aren't measurements of the connection.
 df_results_long <- df_results |> 
-  pivot_longer(cols = -c(start_time, timestamp_utc, timestamp_local_tz, local_tz, result.url),
+  filter(status != "rate_limited") |> 
+  pivot_longer(cols = -c(start_time, timestamp_utc, timestamp_local_tz, local_tz, result.url, status),
                names_to = "metric",
                values_to = "value") |> 
   left_join(df_names, by = c(metric = "orig_name"))
@@ -51,12 +56,14 @@ df_key_events <- read_csv("key_events_log.csv") |>
          datetime_noon = as.POSIXct(paste(date, "12:00:00"), tz = "UTC"),
          event = str_wrap(event, width=20))
 
-# Make a df that has any hours that do NOT have 4 entries. This is a check to be able
-# to confirm that the script ran every 15 minutes.
-df_incomplete <- df_results |>
-  mutate(hour = round_date(start_time, "hour")) |> 
-  group_by(hour) |> summarize(num = n()) |> 
-  filter(num != 4) |> 
+# Make a df that has any hours that do NOT have the expected number of entries. This is a
+# check to be able to confirm that the script ran on schedule: every 15 minutes originally,
+# and then every 30 minutes starting on 2026-12-28.
+df_incomplete <- df_results |> 
+  mutate(hour = floor_date(start_time, "hour"),
+         expected = if_else(hour < ymd_hms("2026-12-28 10:00:00"), 4, 2)) |> 
+  group_by(hour, expected) |> summarize(num = n(), .groups = "drop") |> 
+  filter(num != expected) |> 
   arrange(hour) 
 
 
@@ -105,7 +112,7 @@ output$ts_plot <- renderPlot({
     filter(grepl(".*Bandwidth.*", clean_name)) |> 
     # Rolling average
     group_by(metric) |> 
-    mutate(rolling_avg = rollmean(value, k = input$rolling_avg, fill = NA, align = "right")) |> 
+    mutate(rolling_avg = rollapplyr(value, input$rolling_avg, mean, na.rm = TRUE, fill = NA)) |> 
     ungroup()
   
   # Filter key events to the selected date range
@@ -143,76 +150,12 @@ output$ts_plot <- renderPlot({
 
 output$outtages <- render_gt({
   
-  # Get the rows involved in outtages in the selected date range
-  df_outtages <- df_results_long |> 
+  df_results |> 
     # Limit to selected date range
     filter(as.Date(start_time) >= as.Date(input$date_range[1]) &
              as.Date(start_time) <= as.Date(input$date_range[2])) |>
-    filter(is.na(value)) |> 
-    group_by(start_time) |> 
-    summarise() |> ungroup() |> 
-    arrange(start_time)
-  
-  # If no outtages, then make a simple table
-  if(nrow(df_outtages)){
-  
-  df_outtages <- df_outtages |> 
-    mutate(time_diff = difftime(start_time, lag(start_time,1))) |> 
-    # Figure out if it's the start, end, or during (NA) the outtage... Step 1
-    mutate(outtage_milestone = case_when(
-      is.na(time_diff) ~ "start",
-      time_diff > 25 ~ "start",
-      lead(time_diff, 1) > 25 ~ "end",
-      # The last row will be an end
-      is.na(lead(time_diff, 1)) ~ "end",
-      TRUE ~ NA
-    )) |> 
-    # Get just the start and end dates
-    filter(!is.na(outtage_milestone)) |> 
-    # Add the end date and duration outtage to the "start" row.
-    mutate(outtage_end = case_when(
-      # For really short outtages, there will only be one outtage detected. The 
-      # above will flag that timestamp as "start" and then there will be no "end".
-      # Just use the start time for the end time
-      outtage_milestone == "start" & lead(outtage_milestone, 1) == "start" ~ start_time,
-      # Another corner case...same as the above, but it's the last row
-      outtage_milestone == "start" & is.na(lead(outtage_milestone, 1)) ~ start_time,
-      # The "normal" condition... start followed by an end
-      outtage_milestone == "start" & lead(outtage_milestone, 1) == "end" ~ lead(start_time, 1),
-      # The "end" rows...which will get filtered out next
-      TRUE ~ NA)) |> 
-    filter(outtage_milestone == "start") |> 
-    select(start_time, outtage_end) |> 
-    mutate(outtage_duration = round(difftime(outtage_end, start_time),1)) |> 
-    mutate(start_time = format(start_time, "%d-%b-%Y %I:%M %p"),
-           outtage_end = format(outtage_end, "%d-%b-%Y %I:%M %p"),
-           outtage_duration = if_else(outtage_duration == 0, "1-29 minutes",
-                                      paste(as.character(round(outtage_duration/3600, 1)), "to", 
-                                            as.character(round(outtage_duration/3600 + 0.5, 1)), "hours"))) |> 
-    select(first_detected = start_time,
-           last_detected = outtage_end,
-           outtage_duration)
-  
-  gt(df_outtages) |> 
-    cols_label(
-      first_detected = "First Detected",
-      last_detected = "Last Detected",
-      outtage_duration = "Outtage Duration"
-    ) |> 
-    tab_options(
-      table.align = "left"  # Left-justify entire table
-    ) |> 
-    tab_style(
-      style = cell_text(align = "center"),
-      locations = cells_column_labels()
-    )
-  } else {
-    df_no_outtages <- tibble(Outtage = "None Detected") |> 
-      gt() |> 
-    tab_options(
-      table.align = "left"  # Left-justify entire table
-    )
-  }
+    detect_outtages() |> 
+    outtages_table()
   
 })
 
